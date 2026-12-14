@@ -31,3 +31,5 @@ frontend-build*.log
 # Deploy secrets / local artifacts
 deploy/.env
 deploy/app.jar
+.pnpm-store/
+docs/codex-scratch/
