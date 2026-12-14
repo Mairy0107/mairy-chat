@@ -10,8 +10,9 @@ const source = await readFile(new URL('./e2ee.js', import.meta.url), 'utf8')
 async function device(userId, server, storage = new Map(), role = 'USER') {
   const auth = { user: { id: userId, role }, token: `test-session-${userId}` }
   const context = vm.createContext({ crypto: webcrypto, TextEncoder, TextDecoder, btoa, atob,
-    window: { addEventListener() {} }, navigator: {},
-    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } })
+    window: { addEventListener() {} }, navigator: globalThis.navigator || {},
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key) } })
   const module = new vm.SourceTextModule(source, { context })
   await module.link(specifier => {
     const isAuth = specifier === '../auth'
@@ -168,7 +169,40 @@ test('two devices exchange only ciphertext and reject tampering or missing ident
   await assert.rejects(member.api.loadRoomKey('8', 'test-room'))
 })
 
+/** 房主提交成功但响应丢失时，刷新后仍能凭本机生成的指纹核验信封。 */
+test('owner can verify the original envelope after a lost initialization response', async () => {
+  const server = relay()
+  const owner = await device('1', async (userId, path, options) => {
+    const result = await server.request(userId, path, options)
+    if (path.endsWith('/members/1')) throw new Error('请求超时')
+    return result
+  })
+  const password = webcrypto.randomUUID()
+  await owner.api.unlockIdentity(password)
+  await assert.rejects(owner.api.loadRoomKey('12', 'test-room'), /请求超时/)
+  assert.equal(owner.api.hasRoomPin('12'), false)
 
+  const refreshed = await device('1', server.request, owner.storage)
+  await refreshed.api.unlockIdentity(password)
+  const original = server.wraps.get('12:1')
+  // 相同设备公钥和房间标签下，换成另一把内容密钥也必须被拒绝。
+  const other = await refreshed.api.loadRoomKey('13', 'test-room')
+  const recipient = server.identities.get('1')
+  server.wraps.set('12:1', await refreshed.api.wrapRoomKey('12', other.key, recipient, recipient.fingerprint))
+  await assert.rejects(refreshed.api.loadRoomKey('12', 'test-room'), /房间密钥指纹不匹配/)
+  assert.equal(refreshed.api.hasRoomPin('12'), false)
+  server.wraps.set('12:1', original)
+  await refreshed.api.loadRoomKey('12', 'test-room')
+  assert.equal(refreshed.api.hasRoomPin('12'), true)
+  assert.equal(refreshed.storage.has('mairy.e2ee.v1.room-pin.1.12.pending'), false)
+  // 另一设备先初始化时，待确认值不能像固定指纹一样阻断独立核验。
+  await assert.rejects(owner.api.loadRoomKey('14', 'test-room'), /请求超时/)
+  server.wraps.set('14:1', await refreshed.api.wrapRoomKey('14', other.key, recipient, recipient.fingerprint))
+  const verified = await refreshed.api.loadRoomKey('14', 'test-room', other.fingerprint)
+  assert.equal(verified.fingerprint, other.fingerprint)
+})
+
+/** 仅接受约定分隔符，已固定的房间继续使用本机信任。 */
 test('normalizeFingerprint accepts spaced fingerprints and pinned rooms ignore wrong re-entry', async () => {
   const server = relay()
   const owner = await device('1', server.request)
@@ -181,9 +215,17 @@ test('normalizeFingerprint accepts spaced fingerprints and pinned rooms ignore w
   const colon = first.fingerprint.match(/.{1,2}/g).join(':').toUpperCase()
   assert.equal(owner.api.normalizeFingerprint(spaced), first.fingerprint)
   assert.equal(owner.api.normalizeFingerprint(colon), first.fingerprint)
+  assert.equal(owner.api.normalizeFingerprint(colon.replaceAll(':', '： ')), first.fingerprint)
   const recipient = server.identities.get('2')
-  const wrapped = await owner.api.wrapRoomKey('11', first.key, recipient, member.api.identityFingerprint().match(/.{1,4}/g).join(' '))
+  const deviceHash = member.api.identityFingerprint()
+  await assert.rejects(owner.api.wrapRoomKey('11', first.key, recipient, deviceHash + 'x'), /指纹不一致/)
+  await assert.rejects(owner.api.wrapRoomKey('11', first.key,
+    { ...recipient, fingerprint: deviceHash + '!' }, deviceHash), /指纹不一致/)
+  const wrapped = await owner.api.wrapRoomKey('11', first.key, recipient, deviceHash.match(/.{1,4}/g).join(' '))
   await server.request('1', '/e2ee/rooms/11/members/2', { method: 'PUT', body: wrapped })
+  await assert.rejects(member.api.loadRoomKey('11', 'test-room', spaced + '!'), /完整房间密钥指纹/)
+  await assert.rejects(member.api.loadRoomKey('11', 'test-room', deviceHash), /房间密钥指纹不匹配/)
+  assert.equal(member.api.hasRoomPin('11'), false)
   const second = await member.api.loadRoomKey('11', 'test-room', spaced)
   assert.equal(second.fingerprint, first.fingerprint)
   assert.equal(member.api.hasRoomPin('11'), true)

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
-import { compileScript, parse } from '@vue/compiler-sfc'
+// 通过项目直接依赖的 Vue 加载同版本编译器。
+import { compileScript, parse } from 'vue/compiler-sfc'
 import * as Vue from 'vue'
 
 const { descriptor } = parse(await readFile(new URL('./AssistantView.vue', import.meta.url), 'utf8'))

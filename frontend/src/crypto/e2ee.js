@@ -32,9 +32,9 @@ export async function fingerprint(publicKey) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/** 规范化用户粘贴的指纹：去掉空格、冒号等分隔，并转为小写十六进制。 */
+/** 只移除粘贴时的常用分隔符，保留其他字符供完整指纹校验拒绝。 */
 export function normalizeFingerprint(value) {
-  return String(value ?? '').toLowerCase().replace(/[^a-f0-9]/g, '')
+  return typeof value === 'string' ? value.replace(/[\s:：-]/g, '').toLowerCase() : ''
 }
 
 /** 以账号隔离本地加密保险箱，绝不上传该条存储。 */
@@ -174,7 +174,8 @@ export async function wrapRoomKey(roomId, key, recipient, verifiedFingerprint) {
   const me = currentIdentity()
   const hash = await fingerprint(recipient.publicKey)
   const verified = normalizeFingerprint(verifiedFingerprint)
-  if (hash !== normalizeFingerprint(recipient.fingerprint) || hash !== verified) {
+  // 服务端指纹必须与公钥摘要完全一致，只有用户输入允许带分隔符。
+  if (hash !== recipient.fingerprint || hash !== verified) {
     throw new Error('指纹不一致，请通过可信渠道向成员本人核验完整指纹')
   }
   const publicKey = await crypto.subtle.importKey('spki', fromBase64(recipient.publicKey), rsa, false, ['wrapKey'])
@@ -205,12 +206,24 @@ export function hasRoomPin(roomId) {
   }
 }
 
-/** 房主固定自己生成的密钥；成员首次必须核验房主本人提供的密钥指纹。 */
+/** 按账号和房间串行核验，避免同源标签页同时初始化时覆盖待确认指纹。 */
 export async function loadRoomKey(roomId, token, verifiedRoomFingerprint = '') {
   const me = currentIdentity()
+  const pinName = roomPinName(me.userId, roomId)
+  /** 排队期间若登录身份变化，不再使用原房间凭证。 */
+  function load() {
+    if (currentIdentity() !== me) throw new Error('设备身份已变化，请重试')
+    return readRoomKey(roomId, token, verifiedRoomFingerprint, me, pinName)
+  }
+  return navigator.locks ? navigator.locks.request(pinName, load) : load()
+}
+
+/** 房主固定自己生成的密钥；成员首次必须核验房主本人提供的密钥指纹。 */
+async function readRoomKey(roomId, token, verifiedRoomFingerprint, me, pinName) {
+  const pendingName = pinName + '.pending'
   let state = await request(`/e2ee/rooms/${roomId}`, { token })
   if (!state.wrappedKey && !state.initialized && state.ownerUserId === me.userId) {
-    if (localStorage.getItem(roomPinName(me.userId, roomId))) {
+    if (localStorage.getItem(pinName)) {
       throw new Error('本设备已固定房间密钥，但服务器未返回信封；不能自动重新初始化')
     }
     const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
@@ -219,16 +232,21 @@ export async function loadRoomKey(roomId, token, verifiedRoomFingerprint = '') {
     try { ownPin = await contentKeyFingerprint(ownRaw) } finally { ownRaw.fill(0) }
     const body = await wrapRoomKey(roomId, key, { userId: me.userId, publicKey: me.publicKey,
       fingerprint: me.fingerprint }, me.fingerprint)
+    if (currentIdentity() !== me) throw new Error('设备身份已变化，请重试')
+    // 提交前仅暂存本机生成的摘要，响应丢失后仍可独立核验已落库的信封。
+    localStorage.setItem(pendingName, ownPin)
     try {
       await request(`/e2ee/rooms/${roomId}/members/${me.userId}`, { method: 'PUT', token, body })
       if (currentIdentity() !== me) throw new Error('设备身份已变化，请重试')
       // 只信任本机刚生成并成功提交的密钥，绝不自动信任服务器提供的密钥。
-      const existingPin = localStorage.getItem(roomPinName(me.userId, roomId))
+      const existingPin = localStorage.getItem(pinName)
       if (existingPin && existingPin !== ownPin) throw new Error('房间已固定其他密钥，请停止操作')
-      localStorage.setItem(roomPinName(me.userId, roomId), ownPin)
+      localStorage.setItem(pinName, ownPin)
+      localStorage.removeItem(pendingName)
     } catch (cause) {
       // 并发初始化由服务端行锁裁决，始终重新读取已提交信封。
       if (cause.status !== 409) throw cause
+      if (localStorage.getItem(pendingName) === ownPin) localStorage.removeItem(pendingName)
     }
     state = await request(`/e2ee/rooms/${roomId}`, { token })
   }
@@ -240,25 +258,21 @@ export async function loadRoomKey(roomId, token, verifiedRoomFingerprint = '') {
   try {
     if (raw.length !== 32) throw new Error('房间密钥格式无效')
     const hash = await contentKeyFingerprint(raw)
-    const pinName = roomPinName(me.userId, roomId)
-    const pinned = localStorage.getItem(pinName)
-    const verified = normalizeFingerprint(verifiedRoomFingerprint)
-    // 已固定的本机信任优先；未固定时必须核验房主通过可信渠道提供的完整指纹。
-    if (pinned) {
-      if (pinned !== hash) {
-        throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
-      }
-    } else {
-      if (!/^[a-f0-9]{64}$/.test(verified)) {
-        throw new Error('首次使用或恢复设备后，请输入房主通过可信渠道提供的完整房间密钥指纹')
-      }
-      if (verified !== hash) {
-        throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
-      }
-    }
     const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt', 'decrypt'])
     if (currentIdentity() !== me) throw new Error('设备身份已变化，请重试')
+    // 导入后再读本机固定值，核验与写入之间不再等待异步操作。
+    const pinned = localStorage.getItem(pinName)
+    const pending = state.ownerUserId === me.userId ? localStorage.getItem(pendingName) : null
+    // 另一台设备可能先完成初始化，未确认的摘要不能阻止用户凭离线记录核验。
+    const expected = pinned || normalizeFingerprint(verifiedRoomFingerprint) || pending
+    if (!/^[a-f0-9]{64}$/.test(expected)) {
+      throw new Error('首次使用或恢复设备后，请输入房主通过可信渠道提供的完整房间密钥指纹')
+    }
+    if (expected !== hash) {
+      throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
+    }
     if (!pinned) localStorage.setItem(pinName, hash)
+    if (pending) localStorage.removeItem(pendingName)
     return { key, ownerUserId: state.ownerUserId, fingerprint: hash }
   } finally {
     raw.fill(0)

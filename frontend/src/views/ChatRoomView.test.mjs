@@ -52,7 +52,6 @@ async function room({ secure = true, unlocked = false, verify = false, role = 'U
     encryptVoice: async (...args) => { calls.voice.push(args); assert.equal(args[0], key); return { kind: 'voice', enc: 1, content: 'voice-ciphertext', iv: 'voice-iv' } },
     exportVault: () => '{}',
     importVault: text => { calls.imported.push(text); unlocked = false },
-    normalizeFingerprint: value => String(value || '').toLowerCase().replace(/[^a-f0-9]/g, ''),
     hasRoomPin: () => !needsVerification,
     wrapRoomKey: async (roomId, roomKey, candidate, verified) => {
       assert.equal(roomKey, key)
@@ -204,17 +203,29 @@ test('room verification and backup import preserve the existing flow', async t =
   assert.match(text(view.root), /已加密，当前设备无法解密/)
 })
 
+/** 候选响应中的额外字段不能替代房主通过可信渠道取得的指纹。 */
+test('candidate data cannot prefill or submit the owner verification', async t => {
+  const candidate = { userId: '2', nickname: '成员', fingerprint, verifiedFingerprint: fingerprint }
+  const view = await room({ unlocked: true, candidates: [candidate] })
+  t.after(() => view.app.unmount())
+  const form = view.find(el => el.tag === 'form' && text(el).includes('核验并授权'))[0]
+  await submit(form)
+  assert.equal(view.calls.grants.length, 0)
+  assert.equal(view.find(el => el.tag === 'button', form)[0].props.disabled, true)
+})
+
 /** 房主仍需提交成员本人核验的指纹，管理员没有解锁入口。 */
 test('member grants retain fingerprint verification and admin stays read only', async t => {
   const view = await room({ unlocked: true, candidates: [{ userId: '2', nickname: '成员', fingerprint }] })
   t.after(() => view.app.unmount())
   const dialog = view.find(el => el.tag === 'dialog')[0]
-  const input = view.find(el => el.tag === 'input' && Number(el.props.maxlength) >= 64, dialog)[0]
+  const form = view.find(el => el.tag === 'form' && text(el).includes('核验并授权'), dialog)[0]
+  const input = view.find(el => el.tag === 'input', form)[0]
   input.props['onUpdate:modelValue'](fingerprint)
-  await submit(view.find(el => el.tag === 'form', dialog)[0])
+  await submit(form)
   assert.equal(view.calls.grants[0][0], '/e2ee/rooms/7/members/2')
   assert.equal(view.calls.grants[0][1].body.fingerprint, fingerprint)
-  assert.equal(view.find(el => el.tag === 'input' && Number(el.props.maxlength) >= 64, dialog).length, 0)
+  assert.equal(view.find(el => el.tag === 'form' && text(el).includes('核验并授权'), dialog).length, 0)
   const admin = await room({ role: 'ADMIN' })
   t.after(() => admin.app.unmount())
   assert.equal(admin.find(el => el.props.type === 'password').length, 0)

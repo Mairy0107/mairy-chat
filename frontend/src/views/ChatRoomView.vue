@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listMessages, openChatSocket, sendMessage, request } from '../api/chat'
 import { auth } from '../auth'
 import { decryptMessage, encryptMessage, encryptVoice, maxVoiceBytes, maxVoiceDuration, voiceMimeTypes, exportVault, importVault, identityFingerprint,
-  isUnlocked, loadRoomKey, unlockIdentity, wrapRoomKey, normalizeFingerprint, hasRoomPin } from '../crypto/e2ee'
+  isUnlocked, loadRoomKey, unlockIdentity, wrapRoomKey, hasRoomPin } from '../crypto/e2ee'
 
 const props = defineProps({ chat: { type: Object, required: true } })
 defineEmits(['leave'])
@@ -222,8 +222,7 @@ async function refreshKeys() {
     }
     if (!isUnlocked()) throw new Error('请用登录密码解锁')
     myFingerprint.value = identityFingerprint()
-    const verified = normalizeFingerprint(verifiedRoomFingerprint.value)
-    const result = await loadRoomKey(props.chat.room.id, props.chat.member.token, verified)
+    const result = await loadRoomKey(props.chat.room.id, props.chat.member.token, verifiedRoomFingerprint.value)
     if (disposed) return
     roomKey = result.key
     roomFingerprint.value = result.fingerprint
@@ -231,7 +230,11 @@ async function refreshKeys() {
     keyReady.value = true
     owner.value = result.ownerUserId === auth.user.id
     keyNotice.value = '加密已就绪'
-    if (owner.value) candidates.value = await request('/e2ee/rooms/' + props.chat.room.id + '/candidates', { token: props.chat.member.token })
+    if (owner.value) {
+      const rows = await request('/e2ee/rooms/' + props.chat.room.id + '/candidates', { token: props.chat.member.token })
+      // 核验值只能由房主独立填写，不能从候选响应预填。
+      candidates.value = rows.map(row => ({ ...row, verifiedFingerprint: '' }))
+    }
   } catch (cause) {
     if (!disposed) keyNotice.value = cause.message
   } finally {
@@ -267,10 +270,10 @@ async function unlockKeys() {
 
 /** 房主核验成员本人提供的完整指纹后提交专属信封。 */
 async function grantMember(candidate) {
-  if (keyBusy.value || !keyReady.value) return
+  if (keyBusy.value || !keyReady.value || !candidate.verifiedFingerprint) return
   keyBusy.value = true
   try {
-    const body = await wrapRoomKey(props.chat.room.id, roomKey, candidate, normalizeFingerprint(candidate.verifiedFingerprint || ''))
+    const body = await wrapRoomKey(props.chat.room.id, roomKey, candidate, candidate.verifiedFingerprint)
     await request('/e2ee/rooms/' + props.chat.room.id + '/members/' + candidate.userId,
       { method: 'PUT', token: props.chat.member.token, body })
     candidates.value = candidates.value.filter(row => row.userId !== candidate.userId)
@@ -537,7 +540,7 @@ onBeforeUnmount(() => {
             <div class="key-section-content">
               <form v-if="!keyReady" class="key-form" @submit.prevent="refreshKeys">
                 <p class="muted">请输入房主页面「房间密钥指纹」中的完整值；可带空格或冒号，不要与「设备指纹」混淆。</p>
-                <label>房主提供的完整房间密钥指纹<input v-model="verifiedRoomFingerprint" autocomplete="off" maxlength="128"
+                <label>房主提供的完整房间密钥指纹<input v-model="verifiedRoomFingerprint" autocomplete="off"
                   :required="!hasRoomPin(chat.room.id)" :disabled="keyBusy || !secureContext"
                   placeholder="通过其他可信渠道向房主获取" /></label>
                 <button :disabled="keyBusy || !secureContext">{{ hasRoomPin(chat.room.id) ? '刷新密钥' : '核验指纹' }}</button>
@@ -562,7 +565,8 @@ onBeforeUnmount(() => {
               <details v-for="candidate in candidates" :key="candidate.userId" class="key-candidate">
                 <summary>{{ candidate.nickname }}（账号 {{ candidate.userId }}）</summary>
                 <form class="key-form" @submit.prevent="grantMember(candidate)">
-                  <label>成员本人提供的完整设备身份指纹<input v-model="candidate.verifiedFingerprint" autocomplete="off" maxlength="128" required :disabled="keyBusy" /></label>
+                  <label>成员本人提供的完整设备身份指纹<input v-model="candidate.verifiedFingerprint"
+                    autocomplete="off" required :disabled="keyBusy" /></label>
                   <button :disabled="keyBusy || !candidate.verifiedFingerprint">核验并授权</button>
                 </form>
               </details>
