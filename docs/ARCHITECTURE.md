@@ -91,7 +91,7 @@
 
 Vite 开发 base 为 `/`，生产 base 为 `/chat/`，路由通过 `import.meta.env.BASE_URL` 使用相同前缀。开发 / 预览代理覆盖 `/api`、`/ws`，并把 `/chat/api`、`/chat/ws` 改写为后端对应路径。所有 `VITE_` 变量均可进入浏览器，不能放密码或私钥。
 
-当前 `WebConfig` 的 CORS 方法仅允许 GET、POST、OPTIONS，E2EE 的两个写入接口使用 PUT。因此独立来源直连后端的 E2EE PUT 预检会受限；本地 Vite 和生产 nginx 的同源代理路径不依赖此跨源调用方式。此限制尚未修复。
+当前 `WebConfig` 的 CORS 方法允许 GET、POST、PUT、OPTIONS，覆盖 E2EE 身份登记与信封授权的 PUT 写入；本地 Vite 和生产 nginx 的同源代理路径同样可用。
 
 ## 4. 认证与 Token
 

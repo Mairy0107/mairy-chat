@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listMessages, openChatSocket, sendMessage, request } from '../api/chat'
 import { auth } from '../auth'
 import { decryptMessage, encryptMessage, encryptVoice, maxVoiceBytes, maxVoiceDuration, voiceMimeTypes, exportVault, importVault, identityFingerprint,
-  isUnlocked, loadRoomKey, unlockIdentity, wrapRoomKey } from '../crypto/e2ee'
+  isUnlocked, loadRoomKey, unlockIdentity, wrapRoomKey, normalizeFingerprint, hasRoomPin } from '../crypto/e2ee'
 
 const props = defineProps({ chat: { type: Object, required: true } })
 defineEmits(['leave'])
@@ -222,7 +222,8 @@ async function refreshKeys() {
     }
     if (!isUnlocked()) throw new Error('请用登录密码解锁')
     myFingerprint.value = identityFingerprint()
-    const result = await loadRoomKey(props.chat.room.id, props.chat.member.token, verifiedRoomFingerprint.value)
+    const verified = normalizeFingerprint(verifiedRoomFingerprint.value)
+    const result = await loadRoomKey(props.chat.room.id, props.chat.member.token, verified)
     if (disposed) return
     roomKey = result.key
     roomFingerprint.value = result.fingerprint
@@ -269,7 +270,7 @@ async function grantMember(candidate) {
   if (keyBusy.value || !keyReady.value) return
   keyBusy.value = true
   try {
-    const body = await wrapRoomKey(props.chat.room.id, roomKey, candidate, candidate.verifiedFingerprint || '')
+    const body = await wrapRoomKey(props.chat.room.id, roomKey, candidate, normalizeFingerprint(candidate.verifiedFingerprint || ''))
     await request('/e2ee/rooms/' + props.chat.room.id + '/members/' + candidate.userId,
       { method: 'PUT', token: props.chat.member.token, body })
     candidates.value = candidates.value.filter(row => row.userId !== candidate.userId)
@@ -532,23 +533,25 @@ onBeforeUnmount(() => {
             </div>
           </details>
           <details v-if="myFingerprint" class="key-section" :open="!keyReady">
-            <summary>房间指纹</summary>
+            <summary>房间密钥指纹</summary>
             <div class="key-section-content">
               <form v-if="!keyReady" class="key-form" @submit.prevent="refreshKeys">
-                <label>房主提供的完整指纹<input v-model="verifiedRoomFingerprint" autocomplete="off" maxlength="64" required
-                  :disabled="keyBusy || !secureContext" placeholder="通过其他可信渠道向房主获取" /></label>
-                <button :disabled="keyBusy || !secureContext">核验指纹</button>
+                <p class="muted">请输入房主页面「房间密钥指纹」中的完整值；可带空格或冒号，不要与「设备指纹」混淆。</p>
+                <label>房主提供的完整房间密钥指纹<input v-model="verifiedRoomFingerprint" autocomplete="off" maxlength="128"
+                  :required="!hasRoomPin(chat.room.id)" :disabled="keyBusy || !secureContext"
+                  placeholder="通过其他可信渠道向房主获取" /></label>
+                <button :disabled="keyBusy || !secureContext">{{ hasRoomPin(chat.room.id) ? '刷新密钥' : '核验指纹' }}</button>
               </form>
               <template v-else>
-                <p class="muted">已核验。房主可通过可信渠道分享此指纹。</p>
+                <p class="muted">已核验。房主可通过可信渠道分享此房间密钥指纹（不是设备指纹）。</p>
                 <p class="key-fingerprint">{{ roomFingerprint }}</p>
               </template>
             </div>
           </details>
           <details v-if="myFingerprint" class="key-section">
-            <summary>设备指纹</summary>
+            <summary>设备身份指纹</summary>
             <div class="key-section-content">
-              <p class="muted">通过可信渠道发给房主，用于成员授权。</p>
+              <p class="muted">通过可信渠道发给房主，用于成员授权；这不是房间密钥指纹。</p>
               <p class="key-fingerprint">{{ myFingerprint }}</p>
             </div>
           </details>
@@ -559,7 +562,7 @@ onBeforeUnmount(() => {
               <details v-for="candidate in candidates" :key="candidate.userId" class="key-candidate">
                 <summary>{{ candidate.nickname }}（账号 {{ candidate.userId }}）</summary>
                 <form class="key-form" @submit.prevent="grantMember(candidate)">
-                  <label>成员本人提供的完整指纹<input v-model="candidate.verifiedFingerprint" autocomplete="off" maxlength="64" required :disabled="keyBusy" /></label>
+                  <label>成员本人提供的完整设备身份指纹<input v-model="candidate.verifiedFingerprint" autocomplete="off" maxlength="128" required :disabled="keyBusy" /></label>
                   <button :disabled="keyBusy || !candidate.verifiedFingerprint">核验并授权</button>
                 </form>
               </details>

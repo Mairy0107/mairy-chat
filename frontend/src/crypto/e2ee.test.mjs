@@ -167,3 +167,27 @@ test('two devices exchange only ciphertext and reject tampering or missing ident
   server.wraps.set('8:2', wrapped)
   await assert.rejects(member.api.loadRoomKey('8', 'test-room'))
 })
+
+
+test('normalizeFingerprint accepts spaced fingerprints and pinned rooms ignore wrong re-entry', async () => {
+  const server = relay()
+  const owner = await device('1', server.request)
+  const member = await device('2', server.request)
+  const password = Buffer.from(webcrypto.getRandomValues(new Uint8Array(24))).toString('base64')
+  await owner.api.unlockIdentity(password)
+  await member.api.unlockIdentity(password)
+  const first = await owner.api.loadRoomKey('11', 'test-room')
+  const spaced = first.fingerprint.match(/.{1,8}/g).join(' ')
+  const colon = first.fingerprint.match(/.{1,2}/g).join(':').toUpperCase()
+  assert.equal(owner.api.normalizeFingerprint(spaced), first.fingerprint)
+  assert.equal(owner.api.normalizeFingerprint(colon), first.fingerprint)
+  const recipient = server.identities.get('2')
+  const wrapped = await owner.api.wrapRoomKey('11', first.key, recipient, member.api.identityFingerprint().match(/.{1,4}/g).join(' '))
+  await server.request('1', '/e2ee/rooms/11/members/2', { method: 'PUT', body: wrapped })
+  const second = await member.api.loadRoomKey('11', 'test-room', spaced)
+  assert.equal(second.fingerprint, first.fingerprint)
+  assert.equal(member.api.hasRoomPin('11'), true)
+  // 已固定后即使再传入错误指纹，仍应继续使用本机信任，避免表单误填阻断刷新。
+  const reloaded = await member.api.loadRoomKey('11', 'test-room', '0'.repeat(64))
+  assert.equal(reloaded.fingerprint, first.fingerprint)
+})

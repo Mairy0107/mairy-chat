@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
-import { compileScript, parse } from '@vue/compiler-sfc'
+import { compileScript, parse } from 'vue/compiler-sfc'
 import * as Vue from 'vue'
 
 const source = await readFile(new URL('./ChatRoomView.vue', import.meta.url), 'utf8')
@@ -52,6 +52,8 @@ async function room({ secure = true, unlocked = false, verify = false, role = 'U
     encryptVoice: async (...args) => { calls.voice.push(args); assert.equal(args[0], key); return { kind: 'voice', enc: 1, content: 'voice-ciphertext', iv: 'voice-iv' } },
     exportVault: () => '{}',
     importVault: text => { calls.imported.push(text); unlocked = false },
+    normalizeFingerprint: value => String(value || '').toLowerCase().replace(/[^a-f0-9]/g, ''),
+    hasRoomPin: () => !needsVerification,
     wrapRoomKey: async (roomId, roomKey, candidate, verified) => {
       assert.equal(roomKey, key)
       assert.equal(verified, candidate.fingerprint)
@@ -207,12 +209,12 @@ test('member grants retain fingerprint verification and admin stays read only', 
   const view = await room({ unlocked: true, candidates: [{ userId: '2', nickname: '成员', fingerprint }] })
   t.after(() => view.app.unmount())
   const dialog = view.find(el => el.tag === 'dialog')[0]
-  const input = view.find(el => el.tag === 'input' && el.props.maxlength === '64', dialog)[0]
+  const input = view.find(el => el.tag === 'input' && Number(el.props.maxlength) >= 64, dialog)[0]
   input.props['onUpdate:modelValue'](fingerprint)
   await submit(view.find(el => el.tag === 'form', dialog)[0])
   assert.equal(view.calls.grants[0][0], '/e2ee/rooms/7/members/2')
   assert.equal(view.calls.grants[0][1].body.fingerprint, fingerprint)
-  assert.equal(view.find(el => el.tag === 'input' && el.props.maxlength === '64', dialog).length, 0)
+  assert.equal(view.find(el => el.tag === 'input' && Number(el.props.maxlength) >= 64, dialog).length, 0)
   const admin = await room({ role: 'ADMIN' })
   t.after(() => admin.app.unmount())
   assert.equal(admin.find(el => el.props.type === 'password').length, 0)

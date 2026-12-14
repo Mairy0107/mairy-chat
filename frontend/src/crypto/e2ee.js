@@ -32,6 +32,11 @@ export async function fingerprint(publicKey) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+/** 规范化用户粘贴的指纹：去掉空格、冒号等分隔，并转为小写十六进制。 */
+export function normalizeFingerprint(value) {
+  return String(value ?? '').toLowerCase().replace(/[^a-f0-9]/g, '')
+}
+
 /** 以账号隔离本地加密保险箱，绝不上传该条存储。 */
 function vaultName(userId) {
   return `mairy.e2ee.v1.vault.${userId}`
@@ -168,7 +173,8 @@ function wrapLabel(roomId, userId, hash) {
 export async function wrapRoomKey(roomId, key, recipient, verifiedFingerprint) {
   const me = currentIdentity()
   const hash = await fingerprint(recipient.publicKey)
-  if (hash !== recipient.fingerprint || hash !== verifiedFingerprint.trim().toLowerCase()) {
+  const verified = normalizeFingerprint(verifiedFingerprint)
+  if (hash !== normalizeFingerprint(recipient.fingerprint) || hash !== verified) {
     throw new Error('指纹不一致，请通过可信渠道向成员本人核验完整指纹')
   }
   const publicKey = await crypto.subtle.importKey('spki', fromBase64(recipient.publicKey), rsa, false, ['wrapKey'])
@@ -187,6 +193,16 @@ async function contentKeyFingerprint(raw) {
 /** 按当前账号和房间隔离本地信任指纹，不能从服务端信封自动信任。 */
 function roomPinName(userId, roomId) {
   return 'mairy.e2ee.v1.room-pin.' + userId + '.' + roomId
+}
+
+/** 当前账号是否已在本机固定过该房间的信任指纹。 */
+export function hasRoomPin(roomId) {
+  try {
+    const me = currentIdentity()
+    return /^[a-f0-9]{64}$/.test(localStorage.getItem(roomPinName(me.userId, roomId)) || '')
+  } catch {
+    return false
+  }
 }
 
 /** 房主固定自己生成的密钥；成员首次必须核验房主本人提供的密钥指纹。 */
@@ -226,12 +242,19 @@ export async function loadRoomKey(roomId, token, verifiedRoomFingerprint = '') {
     const hash = await contentKeyFingerprint(raw)
     const pinName = roomPinName(me.userId, roomId)
     const pinned = localStorage.getItem(pinName)
-    const verified = verifiedRoomFingerprint.trim().toLowerCase()
-    if (!pinned && !/^[a-f0-9]{64}$/.test(verified)) {
-      throw new Error('首次使用或恢复设备后，请输入房主通过可信渠道提供的完整房间密钥指纹')
-    }
-    if ((pinned && pinned !== hash) || (verified && verified !== hash)) {
-      throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
+    const verified = normalizeFingerprint(verifiedRoomFingerprint)
+    // 已固定的本机信任优先；未固定时必须核验房主通过可信渠道提供的完整指纹。
+    if (pinned) {
+      if (pinned !== hash) {
+        throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
+      }
+    } else {
+      if (!/^[a-f0-9]{64}$/.test(verified)) {
+        throw new Error('首次使用或恢复设备后，请输入房主通过可信渠道提供的完整房间密钥指纹')
+      }
+      if (verified !== hash) {
+        throw new Error('房间密钥指纹不匹配，可能是服务器替换信封；已停止解密和发送')
+      }
     }
     const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt', 'decrypt'])
     if (currentIdentity() !== me) throw new Error('设备身份已变化，请重试')
